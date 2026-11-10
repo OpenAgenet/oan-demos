@@ -21,7 +21,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey,
 
 REPO_ROOT = Path(os.environ.get("OAN_DATA_ROOT", Path(__file__).resolve().parents[4].parent / "oan-reference-services")).resolve()
 DEFAULT_DID_DOCUMENT = REPO_ROOT / "data" / "demo-service-agent" / "did-document.json"
-SERVICE_KEYPAIR = REPO_ROOT / "data" / "demo-service-agent" / "keys" / "keypair.json"
+SERVICE_KEYPAIR = REPO_ROOT / "data" / "demo-service-agent" / "identity.json"
 SERVICE_REGISTRATION_CREDENTIAL = REPO_ROOT / "data" / "demo-service-agent" / "credentials" / "resource-registration-vc.json"
 REGISTRAR_DID_DOCUMENT = REPO_ROOT / "data" / "registrar" / "did-document.json"
 DISCOVERY_DID_DOCUMENT = REPO_ROOT / "data" / "discovery" / "did-document.json"
@@ -193,19 +193,21 @@ def verify_discovery_response_binding(discovery_response: dict[str, Any], servic
 def sign_value(value: dict[str, Any], keypair: dict[str, Any]) -> dict[str, Any]:
     unsigned = copy.deepcopy(value)
     unsigned.pop("proof", None)
+    if "verificationMethodId" not in keypair and "keyId" not in keypair:
+        raise ValueError("missing_signing_verification_method")
     private_key = private_key_from_jwk(keypair["privateKeyJwk"])
     crypto_suite = str(keypair.get("cryptoSuite") or "Ed25519Sha256")
     if crypto_suite not in ED25519_SUITES:
         raise ValueError(f"unsupported_crypto_suite_for_python_agent: {crypto_suite}")
     proof = {
         "type": "Ed25519Signature2020",
-        "creator": keypair["keyId"],
+        "creator": (keypair.get("verificationMethodId") or keypair["keyId"]),
         "created": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
         "proofPurpose": "assertionMethod",
         "proofValue": b64url_encode(private_key.sign(signature_input(unsigned, crypto_suite))),
         "cryptoSuite": crypto_suite,
         "hashAlgorithm": "SHA-256",
-        "verificationMethod": keypair["keyId"],
+        "verificationMethod": (keypair.get("verificationMethodId") or keypair["keyId"]),
     }
     return {**unsigned, "proof": proof}
 

@@ -22,7 +22,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey,
 
 REPO_ROOT = Path(os.environ.get("OAN_DATA_ROOT", Path(__file__).resolve().parents[4].parent / "oan-reference-services")).resolve()
 USER_DID_DOCUMENT = REPO_ROOT / "data" / "user-agent" / "did-document.json"
-USER_KEYPAIR = REPO_ROOT / "data" / "user-agent" / "keys" / "keypair.json"
+USER_KEYPAIR = REPO_ROOT / "data" / "user-agent" / "identity.json"
 USER_CREDENTIAL = REPO_ROOT / "data" / "user-agent" / "credentials" / "user-agent-registration.json"
 REGISTRAR_DID_DOCUMENT = REPO_ROOT / "data" / "registrar" / "did-document.json"
 DISCOVERY_DID_DOCUMENT = REPO_ROOT / "data" / "discovery" / "did-document.json"
@@ -43,6 +43,20 @@ def b64url_decode(value: str) -> bytes:
 
 def b64url_encode(value: bytes) -> str:
     return base64.urlsafe_b64encode(value).decode("ascii").rstrip("=")
+
+
+def decode_signature(value: str) -> bytes:
+    if value.startswith("z") and len(value) != 86:
+        alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+        number = 0
+        for char in value[1:]:
+            number = number * 58 + alphabet.index(char)
+        raw = number.to_bytes((number.bit_length() + 7) // 8, "big")
+        raw = b"\x00" * (len(value[1:]) - len(value[1:].lstrip("1"))) + raw
+        if len(raw) != 64:
+            raise ValueError("invalid_signature_length")
+        return raw
+    return b64url_decode(value)
 
 
 def canonical_json(value: Any) -> str:
@@ -99,15 +113,18 @@ def sign_value(value: dict[str, Any], keypair: dict[str, Any]) -> dict[str, Any]
     crypto_suite = str(keypair.get("cryptoSuite") or "Ed25519Sha256")
     if crypto_suite not in ED25519_SUITES:
         raise ValueError(f"unsupported_crypto_suite_for_python_agent: {crypto_suite}")
+    key_id = keypair.get("verificationMethodId") or keypair.get("keyId")
+    if not key_id:
+        raise ValueError("missing_verification_method_id")
     proof = {
         "type": "Ed25519Signature2020",
-        "creator": keypair["keyId"],
+        "creator": key_id,
         "created": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
         "proofPurpose": "authentication",
         "proofValue": b64url_encode(private_key.sign(signature_input(unsigned, crypto_suite))),
         "cryptoSuite": crypto_suite,
         "hashAlgorithm": "SHA-256",
-        "verificationMethod": keypair["keyId"],
+        "verificationMethod": key_id,
     }
     return {**unsigned, "proof": proof}
 
@@ -121,7 +138,7 @@ def verify_proof_payload(payload: Any, proof: dict[str, Any], did_document: dict
     if suite not in ED25519_SUITES:
         raise ValueError(f"unsupported_crypto_suite_for_python_agent: {suite}")
     public_key = public_key_from_did_document(did_document, creator)
-    public_key.verify(b64url_decode(signature), signature_input(payload, suite))
+    public_key.verify(decode_signature(signature), signature_input(payload, suite))
     return True
 
 
@@ -139,7 +156,7 @@ def verify_signed_value(value: dict[str, Any], did_document: dict[str, Any], pro
     unsigned.pop(proof_field, None)
     unsigned.pop("proofCreator", None)
     public_key = public_key_from_did_document(did_document, creator)
-    public_key.verify(b64url_decode(signature), signature_input(unsigned, suite))
+    public_key.verify(decode_signature(signature), signature_input(unsigned, suite))
     return True
 
 
@@ -212,8 +229,18 @@ def verify_service_registration_credential(
         raise ValueError("service_registration_credential_type_invalid")
     if credential.get("issuer") != registrar_did_document.get("id"):
         raise ValueError("service_registration_credential_issuer_mismatch")
-    if not verify_signed_value(credential, registrar_did_document):
-        raise ValueError("service_registration_credential_signature_invalid")
+    method_id = (credential.get("proof") or {}).get("verificationMethod")
+    method = next((m for m in registrar_did_document.get("verificationMethod", []) if m.get("id") == method_id), None)
+    if not method or method_id not in registrar_did_document.get("assertionMethod", []):
+        raise ValueError("service_registration_credential_verification_method_invalid")
+    proof = credential["proof"]
+    if proof.get("proofPurpose") != "assertionMethod" or proof.get("type") != "Ed25519Signature2020":
+        raise ValueError("service_registration_credential_proof_invalid")
+    unsigned = copy.deepcopy(credential)
+    unsigned.pop("proof", None)
+    public_key_from_did_document(registrar_did_document, method_id).verify(
+        decode_signature(proof["proofValue"]), canonical_json(unsigned).encode("utf-8")
+    )
 
     status = credential.get("credentialStatus") or {}
     if isinstance(status, dict) and status.get("status") != "active":
@@ -223,7 +250,7 @@ def verify_service_registration_credential(
     if not isinstance(subject, dict):
         raise ValueError("service_registration_credential_subject_missing")
     package_did = package.get("resourceDid") or package.get("did")
-    if subject.get("id") != package_did or subject.get("resourceDid") != package_did:
+    if subject.get("id") != package_did or subject.get("resourceDid", package_did) != package_did:
         raise ValueError("service_registration_credential_subject_mismatch")
     if subject.get("resourceType") != package.get("resourceType"):
         raise ValueError("service_registration_credential_resource_type_mismatch")
@@ -353,7 +380,7 @@ def endpoint_base(service_endpoint: str) -> str:
 def main() -> None:
     user_did_document = load_json(USER_DID_DOCUMENT)
     query = {
-        "capabilityTags": ["domain.demo.service"],
+        "capabilityTags": ["demo.agent_service"],
         "resourceType": "agent_service",
         "protocol": "http",
         "limit": 1,
