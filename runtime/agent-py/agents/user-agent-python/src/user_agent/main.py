@@ -30,11 +30,18 @@ ROOT_DID_DOCUMENT = REPO_ROOT / "data" / "root" / "did-document.json"
 ROOT_BULLETIN = REPO_ROOT / "data" / "root" / "bulletin.json"
 ROOT_AUTHORIZATION_STATE = REPO_ROOT / "data" / "root" / "authorization-state.json"
 DISCOVERY_ENDPOINT = "http://127.0.0.1:8002"
+REGISTRAR_TRANSPORT_ENDPOINT = os.environ.get("OAN_REGISTRAR_TRANSPORT_ENDPOINT", "").strip()
 MAX_DISCOVERY_RESPONSE_AGE = timedelta(minutes=5)
 AGENT_SERVICE_TYPES = {"AgentService", "OANAgentService"}
 ED25519_MODERN_SUITES = {"Ed25519Sha256", "ed25519-sha256"}
 ED25519_LEGACY_SUITES = {"Ed25519Sha256Legacy", "ed25519-sha256-legacy"}
 ED25519_SUITES = ED25519_MODERN_SUITES | ED25519_LEGACY_SUITES
+VC_CONTEXTS = [
+    "https://www.w3.org/ns/credentials/v2",
+    "https://www.openagenet.xyz/ns/credentials",
+]
+RESOURCE_REGISTRATION_SCHEMA = "https://www.openagenet.xyz/schemas/credentials/OANResourceRegistrationCredential.json"
+ED25519_MULTIKEY_PREFIX = b"\xed\x01"
 
 
 def b64url_decode(value: str) -> bytes:
@@ -57,6 +64,19 @@ def decode_signature(value: str) -> bytes:
             raise ValueError("invalid_signature_length")
         return raw
     return b64url_decode(value)
+
+
+def base58_decode(value: str) -> bytes:
+    alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+    number = 0
+    for char in value:
+        try:
+            digit = alphabet.index(char)
+        except ValueError as exc:
+            raise ValueError("invalid_base58_value") from exc
+        number = number * 58 + digit
+    raw = number.to_bytes((number.bit_length() + 7) // 8, "big")
+    return b"\x00" * (len(value) - len(value.lstrip("1"))) + raw
 
 
 def canonical_json(value: Any) -> str:
@@ -104,6 +124,46 @@ def public_key_from_did_document(did_document: dict[str, Any], key_id: str) -> E
         if assertion_methods:
             return public_key_from_did_document(did_document, str(assertion_methods[0]))
     raise ValueError(f"verification method not found: {key_id}")
+
+
+def credential_public_key_from_did_document(
+    did_document: dict[str, Any], key_id: str, issuer: str
+) -> Ed25519PublicKey:
+    method = next(
+        (item for item in did_document.get("verificationMethod", []) if item.get("id") == key_id),
+        None,
+    )
+    if (
+        not isinstance(method, dict)
+        or method.get("type") != "Multikey"
+        or method.get("controller") != issuer
+        or "publicKeyJwk" in method
+        or key_id not in did_document.get("assertionMethod", [])
+    ):
+        raise ValueError("service_registration_credential_verification_method_invalid")
+    encoded = method.get("publicKeyMultibase")
+    if not isinstance(encoded, str) or not encoded.startswith("z"):
+        raise ValueError("service_registration_credential_verification_method_invalid")
+    decoded = base58_decode(encoded[1:])
+    if len(decoded) != 34 or not decoded.startswith(ED25519_MULTIKEY_PREFIX):
+        raise ValueError("service_registration_credential_verification_method_invalid")
+    return Ed25519PublicKey.from_public_bytes(decoded[2:])
+
+
+def credential_signature_input(credential: dict[str, Any], proof: dict[str, Any]) -> bytes:
+    proof_configuration = {
+        "@context": proof.get("@context"),
+        "type": proof.get("type"),
+        "cryptosuite": proof.get("cryptosuite"),
+        "created": proof.get("created"),
+        "verificationMethod": proof.get("verificationMethod"),
+        "proofPurpose": proof.get("proofPurpose"),
+    }
+    unsigned = copy.deepcopy(credential)
+    unsigned.pop("proof", None)
+    proof_hash = hashlib.sha256(canonical_json(proof_configuration).encode("utf-8")).digest()
+    document_hash = hashlib.sha256(canonical_json(unsigned).encode("utf-8")).digest()
+    return proof_hash + document_hash
 
 
 def sign_value(value: dict[str, Any], keypair: dict[str, Any]) -> dict[str, Any]:
@@ -224,32 +284,84 @@ def verify_service_registration_credential(
     credential: dict[str, Any],
     package: dict[str, Any],
     registrar_did_document: dict[str, Any],
+    status_response: dict[str, Any],
 ) -> dict[str, Any]:
+    if credential.get("@context") != VC_CONTEXTS:
+        raise ValueError("service_registration_credential_context_invalid")
+    if "issuanceDate" in credential or "expirationDate" in credential:
+        raise ValueError("service_registration_credential_legacy_time_invalid")
+    valid_from = credential.get("validFrom")
+    if not isinstance(valid_from, str):
+        raise ValueError("service_registration_credential_valid_from_invalid")
+    now = datetime.now(UTC)
+    parsed_valid_from = parse_utc_timestamp(valid_from, "service_registration_credential_valid_from_invalid")
+    if parsed_valid_from > now + timedelta(seconds=30):
+        raise ValueError("service_registration_credential_not_yet_valid")
+    valid_until = credential.get("validUntil")
+    if valid_until is not None:
+        if not isinstance(valid_until, str):
+            raise ValueError("service_registration_credential_valid_until_invalid")
+        if parse_utc_timestamp(valid_until, "service_registration_credential_valid_until_invalid") <= now:
+            raise ValueError("service_registration_credential_expired")
     if "OANResourceRegistrationCredential" not in credential_type_set(credential):
         raise ValueError("service_registration_credential_type_invalid")
-    if credential.get("issuer") != registrar_did_document.get("id"):
+    issuer = credential.get("issuer")
+    if issuer != registrar_did_document.get("id"):
         raise ValueError("service_registration_credential_issuer_mismatch")
-    method_id = (credential.get("proof") or {}).get("verificationMethod")
-    method = next((m for m in registrar_did_document.get("verificationMethod", []) if m.get("id") == method_id), None)
-    if not method or method_id not in registrar_did_document.get("assertionMethod", []):
-        raise ValueError("service_registration_credential_verification_method_invalid")
-    proof = credential["proof"]
-    if proof.get("proofPurpose") != "assertionMethod" or proof.get("type") != "Ed25519Signature2020":
+    schema = credential.get("credentialSchema")
+    if not isinstance(schema, dict) or schema != {
+        "id": RESOURCE_REGISTRATION_SCHEMA,
+        "type": "JsonSchema",
+    }:
+        raise ValueError("service_registration_credential_schema_invalid")
+    proof = credential.get("proof")
+    if not isinstance(proof, dict) or (
+        proof.get("@context") != VC_CONTEXTS
+        or proof.get("type") != "DataIntegrityProof"
+        or proof.get("cryptosuite") != "eddsa-jcs-2022"
+        or proof.get("proofPurpose") != "assertionMethod"
+        or not isinstance(proof.get("created"), str)
+        or not isinstance(proof.get("verificationMethod"), str)
+        or not isinstance(proof.get("proofValue"), str)
+        or not proof["proofValue"].startswith("z")
+    ):
         raise ValueError("service_registration_credential_proof_invalid")
-    unsigned = copy.deepcopy(credential)
-    unsigned.pop("proof", None)
-    public_key_from_did_document(registrar_did_document, method_id).verify(
-        decode_signature(proof["proofValue"]), canonical_json(unsigned).encode("utf-8")
+    parse_utc_timestamp(proof["created"], "service_registration_credential_proof_invalid")
+    method_id = proof["verificationMethod"]
+    credential_public_key_from_did_document(registrar_did_document, method_id, issuer).verify(
+        decode_signature(proof["proofValue"]), credential_signature_input(credential, proof)
     )
 
     status = credential.get("credentialStatus") or {}
-    if isinstance(status, dict) and status.get("status") != "active":
-        raise ValueError("service_registration_credential_not_active")
+    credential_id = credential.get("id")
+    if (
+        not isinstance(credential_id, str)
+        or not isinstance(status, dict)
+        or status.get("type") != "OANCredentialStatus"
+        or status.get("credentialId") != credential_id
+        or status.get("issuerDid") != issuer
+        or not isinstance(status.get("id"), str)
+    ):
+        raise ValueError("service_registration_credential_status_invalid")
+    status_url = urlsplit(status["id"])
+    if status_url.scheme not in {"http", "https"} or not status_url.netloc:
+        raise ValueError("service_registration_credential_status_invalid")
 
     subject = credential.get("credentialSubject")
     if not isinstance(subject, dict):
         raise ValueError("service_registration_credential_subject_missing")
     package_did = package.get("resourceDid") or package.get("did")
+    if status.get("subjectDid") != package_did:
+        raise ValueError("service_registration_credential_status_invalid")
+    if not isinstance(status_response, dict) or (
+        status_response.get("credentialId") != credential_id
+        or status_response.get("subjectDid") != package_did
+        or status_response.get("issuerDid") != issuer
+    ):
+        raise ValueError("service_registration_credential_status_invalid")
+    credential_state = status_response.get("state", status_response.get("status"))
+    if credential_state != "active":
+        raise ValueError("service_registration_credential_status_not_active")
     if subject.get("id") != package_did or subject.get("resourceDid", package_did) != package_did:
         raise ValueError("service_registration_credential_subject_mismatch")
     if subject.get("resourceType") != package.get("resourceType"):
@@ -348,6 +460,21 @@ def get_json(url: str) -> dict[str, Any]:
         return json.loads(response.read().decode("utf-8"))
 
 
+def credential_status_transport_url(signed_url: str) -> str:
+    signed = urlsplit(signed_url)
+    if signed.scheme not in {"http", "https"} or not signed.netloc:
+        raise ValueError("service_registration_credential_status_invalid")
+    if not REGISTRAR_TRANSPORT_ENDPOINT:
+        return signed_url
+    transport = urlsplit(REGISTRAR_TRANSPORT_ENDPOINT)
+    if transport.scheme not in {"http", "https"} or not transport.netloc:
+        raise ValueError("registrar_transport_endpoint_invalid")
+    loopback_hosts = {"127.0.0.1", "localhost", "::1"}
+    if signed.hostname not in loopback_hosts or transport.hostname not in loopback_hosts or signed.port != transport.port:
+        raise ValueError("registrar_transport_endpoint_mismatch")
+    return urlunsplit((transport.scheme, transport.netloc, signed.path, signed.query, ""))
+
+
 def build_invocation(target_did: str, discovery_response: dict[str, Any]) -> dict[str, Any]:
     user_did_document = load_json(USER_DID_DOCUMENT)
     body = {
@@ -413,6 +540,9 @@ def main() -> None:
         service_credentials[0],
         package,
         load_json(REGISTRAR_DID_DOCUMENT),
+        get_json(credential_status_transport_url(
+            str(service_credentials[0].get("credentialStatus", {}).get("id") or "")
+        )),
     )
     deployment = hello.get("serviceAgent", {}).get("deployment", {})
     provenance_verified = (

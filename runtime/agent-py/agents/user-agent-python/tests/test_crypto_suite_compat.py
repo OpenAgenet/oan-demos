@@ -40,6 +40,16 @@ def b64url_encode(value: bytes) -> str:
     return base64.urlsafe_b64encode(value).decode("ascii").rstrip("=")
 
 
+def base58_encode(value: bytes) -> str:
+    alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+    number = int.from_bytes(value, "big")
+    encoded = ""
+    while number:
+        number, remainder = divmod(number, 58)
+        encoded = alphabet[remainder] + encoded
+    return "1" * (len(value) - len(value.lstrip(b"\x00"))) + (encoded or "1")
+
+
 class UserAgentCryptoSuiteCompatTests(unittest.TestCase):
     def setUp(self) -> None:
         private_key = Ed25519PrivateKey.generate()
@@ -76,6 +86,21 @@ class UserAgentCryptoSuiteCompatTests(unittest.TestCase):
                 }
             ],
         }
+        self.multikey_id = f"{did}#key-multikey"
+        self.registrar_did_document = {
+            "@context": ["https://www.w3.org/ns/did/v1"],
+            "id": did,
+            "verificationMethod": [
+                {
+                    "id": self.multikey_id,
+                    "type": "Multikey",
+                    "controller": did,
+                    "publicKeyMultibase": "z" + base58_encode(b"\xed\x01" + public_bytes),
+                }
+            ],
+            "assertionMethod": [self.multikey_id],
+        }
+        self.registration_private_key = private_key
 
     def test_sign_and_verify_current_self_describing_payload(self) -> None:
         payload = {"hello": "world"}
@@ -207,13 +232,13 @@ class UserAgentCryptoSuiteCompatTests(unittest.TestCase):
         }
         credential = {
             "@context": [
-                "https://www.w3.org/2018/credentials/v1",
-                "https://openagenet.org/credentials/v1",
+                "https://www.w3.org/ns/credentials/v2",
+                "https://www.openagenet.xyz/ns/credentials",
             ],
             "id": "urn:oan:credential:resource-registration:test",
             "type": ["VerifiableCredential", "OANResourceRegistrationCredential"],
             "issuer": self.did_document["id"],
-            "issuanceDate": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+            "validFrom": datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
             "credentialSubject": {
                 "id": self.did_document["id"],
                 "resourceDid": self.did_document["id"],
@@ -222,24 +247,109 @@ class UserAgentCryptoSuiteCompatTests(unittest.TestCase):
                 "metadataHash": package["metadataHash"],
             },
             "credentialStatus": {
-                "type": "OANResourceRegistrationStatus",
-                "status": "active",
+                "id": "https://registrar.example/credentials/test/status",
+                "type": "OANCredentialStatus",
+                "credentialId": "urn:oan:credential:resource-registration:test",
+                "subjectDid": self.did_document["id"],
+                "issuerDid": self.did_document["id"],
+            },
+            "credentialSchema": {
+                "id": "https://www.openagenet.xyz/schemas/credentials/OANResourceRegistrationCredential.json",
+                "type": "JsonSchema",
             },
         }
-        signed_credential = sign_value(credential, self.keypair)
+        proof = {
+            "@context": [
+                "https://www.w3.org/ns/credentials/v2",
+                "https://www.openagenet.xyz/ns/credentials",
+            ],
+            "type": "DataIntegrityProof",
+            "cryptosuite": "eddsa-jcs-2022",
+            "created": credential["validFrom"],
+            "verificationMethod": self.multikey_id,
+            "proofPurpose": "assertionMethod",
+        }
+        proof_hash = hashlib.sha256(canonical_json(proof).encode("utf-8")).digest()
+        document_hash = hashlib.sha256(canonical_json(credential).encode("utf-8")).digest()
+        signed_credential = {
+            **credential,
+            "proof": {
+                **proof,
+                "proofValue": "z" + base58_encode(
+                    self.registration_private_key.sign(proof_hash + document_hash)
+                ),
+            },
+        }
+        active_status = {
+            "issuerDid": self.did_document["id"],
+            "credentialId": credential["id"],
+            "subjectDid": self.did_document["id"],
+            "state": "active",
+        }
 
         check = verify_service_registration_credential(
             signed_credential,
             package,
-            self.did_document,
+            self.registrar_did_document,
+            active_status,
         )
         self.assertEqual(check["issuer"], self.did_document["id"])
         self.assertEqual(check["subject"], self.did_document["id"])
 
         tampered = copy.deepcopy(package)
         tampered["resourceDid"] = "did:oan:AGDM:wrong"
-        with self.assertRaisesRegex(ValueError, "subject_mismatch"):
-            verify_service_registration_credential(signed_credential, tampered, self.did_document)
+        with self.assertRaisesRegex(ValueError, "status_invalid|subject_mismatch"):
+            verify_service_registration_credential(signed_credential, tampered, self.registrar_did_document, active_status)
+
+        legacy = copy.deepcopy(signed_credential)
+        legacy["@context"][0] = "https://www.w3.org/2018/credentials/v1"
+        with self.assertRaisesRegex(ValueError, "context_invalid"):
+            verify_service_registration_credential(legacy, package, self.registrar_did_document, active_status)
+
+        old_proof = copy.deepcopy(signed_credential)
+        old_proof["proof"]["type"] = "Ed25519Signature2020"
+        with self.assertRaisesRegex(ValueError, "proof_invalid"):
+            verify_service_registration_credential(old_proof, package, self.registrar_did_document, active_status)
+
+        missing_proof_context = copy.deepcopy(signed_credential)
+        missing_proof_context["proof"].pop("@context")
+        with self.assertRaisesRegex(ValueError, "proof_invalid"):
+            verify_service_registration_credential(
+                missing_proof_context, package, self.registrar_did_document, active_status
+            )
+
+        jwk_document = copy.deepcopy(self.registrar_did_document)
+        jwk_document["verificationMethod"][0]["publicKeyJwk"] = self.did_document["verificationMethod"][0]["publicKeyJwk"]
+        with self.assertRaisesRegex(ValueError, "verification_method_invalid"):
+            verify_service_registration_credential(signed_credential, package, jwk_document, active_status)
+
+        missing_assertion = copy.deepcopy(self.registrar_did_document)
+        missing_assertion["assertionMethod"] = []
+        with self.assertRaisesRegex(ValueError, "verification_method_invalid"):
+            verify_service_registration_credential(signed_credential, package, missing_assertion, active_status)
+
+        wrong_multicodec = copy.deepcopy(self.registrar_did_document)
+        raw_key = self.registration_private_key.public_key().public_bytes_raw()
+        wrong_multicodec["verificationMethod"][0]["publicKeyMultibase"] = "z" + base58_encode(b"\xec\x01" + raw_key)
+        with self.assertRaisesRegex(ValueError, "verification_method_invalid"):
+            verify_service_registration_credential(signed_credential, package, wrong_multicodec, active_status)
+
+        tampered_subject = copy.deepcopy(signed_credential)
+        tampered_subject["credentialSubject"]["metadataHash"] = "sha256:tampered"
+        with self.assertRaises(Exception):
+            verify_service_registration_credential(tampered_subject, package, self.registrar_did_document, active_status)
+
+        expired = copy.deepcopy(signed_credential)
+        expired["validUntil"] = "2020-01-01T00:00:00Z"
+        with self.assertRaisesRegex(ValueError, "credential_expired"):
+            verify_service_registration_credential(expired, package, self.registrar_did_document, active_status)
+
+        for state in ["revoked", "unknown"]:
+            inactive_status = {**active_status, "state": state}
+            with self.assertRaisesRegex(ValueError, "status_not_active"):
+                verify_service_registration_credential(
+                    signed_credential, package, self.registrar_did_document, inactive_status
+                )
 
 
 if __name__ == "__main__":

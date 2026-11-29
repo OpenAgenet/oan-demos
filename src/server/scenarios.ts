@@ -8,6 +8,7 @@ import crypto from "node:crypto";
 import path from "node:path";
 import type { DemoArtifact, DemoNode, DemoResource, DemoScenarioId } from "../shared/types.js";
 import type { DemoEventBus } from "./event-bus.js";
+import { verifyCurrentResourceRegistrationCredential } from "./current-credential.js";
 import {
   adminToken,
   buildResourceRegistrationFixture,
@@ -1082,7 +1083,22 @@ async function queryAndConnect(context: DemoContext, bus: DemoEventBus, resource
     throw new Error("Service Agent did not return a resource registration VC");
   }
   const cdnPackage = await getJson<any>(`http://127.0.0.1:${runtime.cdnPort}/cdn/resources/${encodeURIComponent(resourceDid)}`);
-  verifyServiceRegistrationCredential(serviceRegistrationCredential, cdnPackage, readJson(path.join(context.dirs.registrars[0], "did-document.json")));
+  const credentialStatusUrl = serviceRegistrationCredential?.credentialStatus?.id;
+  if (typeof credentialStatusUrl !== "string") throw new Error("service_registration_credential_status_invalid");
+  const signedStatusUrl = new URL(credentialStatusUrl);
+  if (!(["localhost", "127.0.0.1", "::1"].includes(signedStatusUrl.hostname))
+    || Number(signedStatusUrl.port) !== runtime.registrarPorts[0]) {
+    throw new Error("service_registration_credential_status_transport_mismatch");
+  }
+  const credentialStatus = await getJson<any>(
+    `http://127.0.0.1:${runtime.registrarPorts[0]}${signedStatusUrl.pathname}${signedStatusUrl.search}`,
+  );
+  verifyCurrentResourceRegistrationCredential(
+    serviceRegistrationCredential,
+    cdnPackage,
+    readJson(path.join(context.dirs.registrars[0], "did-document.json")),
+    credentialStatus,
+  );
   bus.addArtifact({ id: `${resourceDid}:invocation`, title: "Trusted invocation envelope", owner: "user-agent", resourceDid, kind: "vc", value: invocation });
   bus.addArtifact({
     id: `${resourceDid}:exchanged-service-registration-vc`,
@@ -1097,22 +1113,6 @@ async function queryAndConnect(context: DemoContext, bus: DemoEventBus, resource
   writeResourceArtifact(context, resource, "trusted-invocation-vc-envelope.json", invocation);
   writeResourceArtifact(context, resource, "service-agent-signed-response.json", result.body);
   bus.emit({ kind: "trusted-connected", scenarioId: context.scenarioId, title: "VC exchange verified, business connection established", resourceDid });
-}
-
-function verifyServiceRegistrationCredential(credential: any, resourcePackage: any, registrarDidDocument: any): void {
-  if (!credentialTypes(credential).has("OANResourceRegistrationCredential")) throw new Error("Invalid service registration VC type");
-  if (credential.issuer !== registrarDidDocument.id) throw new Error("Service registration VC issuer mismatch");
-  if (!verifySignedValue(credential, registrarDidDocument)) throw new Error("Service registration VC signature invalid");
-  if (credential.credentialStatus?.status !== "active") throw new Error("Service registration VC is not active");
-  const subject = credential.credentialSubject ?? {};
-  const resourceDid = resourcePackage.resourceDid ?? resourcePackage.did;
-  if (subject.id !== resourceDid || subject.resourceDid !== resourceDid) throw new Error("Service registration VC subject mismatch");
-  if (subject.resourceType !== resourcePackage.resourceType) throw new Error("Service registration VC resource type mismatch");
-  const packageDidDocumentHash = stripSha256(resourcePackage.didDocumentHash ?? sha256Canonical(resourcePackage.didDocument ?? {}));
-  if (stripSha256(subject.didDocumentHash) !== packageDidDocumentHash) throw new Error("Service registration VC DID Document hash mismatch");
-  if (resourcePackage.metadataHash && stripSha256(subject.metadataHash) !== stripSha256(resourcePackage.metadataHash)) {
-    throw new Error("Service registration VC metadata hash mismatch");
-  }
 }
 
 function verifySignedValue(value: any, didDocument: any): boolean {
