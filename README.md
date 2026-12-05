@@ -7,14 +7,69 @@
 
 # OAN Demos
 
+[English](README.md) | [简体中文](README.zh-CN.md)
+
 Local visual demos for OpenAgenet (OAN), an open infrastructure project for the
 Internet of Agents (IoA). The repository is self-contained for normal
 demonstration use: it includes the demo UI, demo server, OAN node executables,
 NATS, genesis identities, fixtures, and the Python agent code under `runtime/`.
 
+The project is designed for a single-machine, repeatable explanation of the OAN
+resource pipeline. It starts real local node processes, submits actual resource
+packages, observes publication and indexing, and turns service events into a
+browser-visible topology and progress view. It is more concrete than a static
+diagram but lighter than the production cross-host end-to-end demonstration.
+
+Developers can use it to understand module responsibilities, validate a bundled
+runtime release, reproduce registration and discovery behavior, or show how
+mixed resource types traverse the same infrastructure. Demonstration state is
+isolated from the official OAN deployment and uses local PostgreSQL, NATS, node
+identities, ports, and fixtures.
+
+The repository owns presentation and local scenario control, not the canonical
+protocol implementations. Current node binaries and identity fixtures are
+copied from the sibling OAN repositories through an explicit refresh workflow,
+and source-mode execution can be selected for development when those siblings
+must be tested directly.
+
 The demos are for showing the complete resource lifecycle locally: registration,
 Root verification, CDN publication, Discovery indexing, semantic discovery, and
 mutual verification before a trusted Service Agent invocation.
+
+The bundled runtime fixtures use the current OAN DID, resource package, and W3C
+VC contract. Registration credentials are resolved by their current status and
+are not silently replaced by archived credentials. Use `npm run sync:runtime`
+after upgrading sibling OAN services or identity fixtures.
+
+## Current Capabilities
+
+- one-command startup of the local web UI, demo API, Root, three Registrars,
+  CDN, publisher, two Discovery nodes, NATS, and optional Python service agent;
+- real registration validation, Root verification, publication queues, CDN
+  storage, Discovery synchronization, and semantic query progress;
+- visual topology and SSE event projection that show each resource as it moves
+  through the pipeline instead of replacing execution with prerecorded output;
+- a trusted Service Agent path that combines resource discovery, current
+  credential resolution, peer evidence, and a protected invocation result;
+- mixed-resource scenarios for Agent Service, Skill, MCP Server, and Tool/API
+  using the same DID and ResourcePackage model;
+- a 1,000-resource high-concurrency scenario for demonstrating throughput,
+  batching, queue movement, dual-Discovery indexing, and aggregate progress;
+- bundled-runtime and sibling-source modes with an explicit synchronization
+  command, so demos can remain stable or follow active development;
+- type checking, production frontend build, current-credential regression
+  tests, API snapshots, and scoped process cleanup.
+
+The local demo keeps infrastructure roles visible. Registrars validate and
+submit, Root authorizes and versions, the publisher moves approved jobs, CDN
+stores the approved artifacts, and Discovery creates queryable indexes. The UI
+does not bypass those boundaries by inserting resources directly into the final
+index.
+
+Identity material in the bundled topology is demo-only. Refreshing the runtime
+updates binaries and fixtures together, and the current-credential test ensures
+that a revoked or archived credential is not silently chosen merely because it
+is present on disk.
 
 For a full setup guide, see [DEPLOYMENT.md](DEPLOYMENT.md).
 
